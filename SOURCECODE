@@ -1,0 +1,172 @@
+#!/usr/bin/env python3
+"""File Integrity Monitoring System (FIMS)
+
+Detects unauthorised changes to files by comparing SHA-256 hashes against a
+trusted baseline.
+
+Commands:
+  init   Build a baseline of a directory
+  check  Compare the directory with the baseline and report changes
+  watch  Re-check at a fixed interval (continuous monitoring)
+"""
+import argparse
+import fnmatch
+import hashlib
+import json
+import logging
+import os
+import sys
+import time
+from datetime import datetime
+
+DEFAULT_BASELINE = "baseline.json"
+DEFAULT_LOG = "fim.log"
+CHUNK = 1024 * 1024  # read files in 1 MB chunks
+
+
+def setup_logging(log_file):
+    logging.basicConfig(
+        filename=log_file,
+        level=logging.INFO,
+        format="%(asctime)s | %(levelname)s | %(message)s",
+    )
+
+
+def hash_file(path, algo="sha256"):
+    """Return the hex digest of a file, or None if it cannot be read."""
+    h = hashlib.new(algo)
+    try:
+        with open(path, "rb") as f:
+            for chunk in iter(lambda: f.read(CHUNK), b""):
+                h.update(chunk)
+    except (PermissionError, FileNotFoundError, OSError):
+        return None
+    return h.hexdigest()
+
+
+def is_excluded(rel_path, patterns):
+    name = os.path.basename(rel_path)
+    return any(fnmatch.fnmatch(name, p) or fnmatch.fnmatch(rel_path, p) for p in patterns)
+
+
+def scan(directory, exclude, algo):
+    """Walk a directory and return {relative_path: {hash, size, mtime}}."""
+    result = {}
+    root = os.path.abspath(directory)
+    for folder, _dirs, files in os.walk(root):
+        for name in files:
+            full = os.path.join(folder, name)
+            rel = os.path.relpath(full, root)
+            if is_excluded(rel, exclude):
+                continue
+            digest = hash_file(full, algo)
+            if digest is None:
+                logging.warning("Could not read %s", rel)
+                continue
+            st = os.stat(full)
+            result[rel] = {"hash": digest, "size": st.st_size, "mtime": st.st_mtime}
+    return result
+
+
+def save_baseline(path, directory, algo, exclude, files):
+    data = {
+        "created": datetime.now().isoformat(timespec="seconds"),
+        "directory": os.path.abspath(directory),
+        "algorithm": algo,
+        "exclude": exclude,
+        "files": files,
+    }
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2)
+
+
+def load_baseline(path):
+    if not os.path.exists(path):
+        sys.exit(f"Baseline '{path}' not found. Run the 'init' command first.")
+    with open(path, encoding="utf-8") as f:
+        return json.load(f)
+
+
+def compare(old, new):
+    added = sorted(set(new) - set(old))
+    deleted = sorted(set(old) - set(new))
+    modified = sorted(p for p in set(old) & set(new) if old[p]["hash"] != new[p]["hash"])
+    return added, modified, deleted
+
+
+def report(added, modified, deleted):
+    if not (added or modified or deleted):
+        print("[OK] No changes detected. All files match the baseline.")
+        logging.info("Check passed: no changes")
+        return False
+    print("[ALERT] Integrity violations detected!")
+    for label, items in (("ADDED", added), ("MODIFIED", modified), ("DELETED", deleted)):
+        for p in items:
+            print(f"  {label:<9} {p}")
+            logging.warning("%s: %s", label, p)
+    print(f"Summary: {len(added)} added, {len(modified)} modified, {len(deleted)} deleted")
+    return True
+
+
+def cmd_init(args):
+    files = scan(args.directory, args.exclude, args.algo)
+    save_baseline(args.baseline, args.directory, args.algo, args.exclude, files)
+    logging.info("Baseline created for %s (%d files)", args.directory, len(files))
+    print(f"Baseline saved to {args.baseline} ({len(files)} files hashed with {args.algo}).")
+
+
+def run_check(args):
+    base = load_baseline(args.baseline)
+    directory = args.directory or base["directory"]
+    new = scan(directory, base["exclude"], base["algorithm"])
+    return report(*compare(base["files"], new))
+
+
+def cmd_check(args):
+    changed = run_check(args)
+    sys.exit(1 if changed else 0)
+
+
+def cmd_watch(args):
+    print(f"Monitoring every {args.interval}s. Press Ctrl+C to stop.")
+    try:
+        while True:
+            print(f"\n--- Check at {datetime.now():%Y-%m-%d %H:%M:%S} ---")
+            run_check(args)
+            time.sleep(args.interval)
+    except KeyboardInterrupt:
+        print("\nMonitoring stopped.")
+
+
+def build_parser():
+    p = argparse.ArgumentParser(description="File Integrity Monitoring System")
+    p.add_argument("--baseline", default=DEFAULT_BASELINE, help="baseline file (default: baseline.json)")
+    p.add_argument("--log", default=DEFAULT_LOG, help="log file (default: fim.log)")
+    sub = p.add_subparsers(dest="command", required=True)
+
+    i = sub.add_parser("init", help="create a baseline")
+    i.add_argument("directory", help="directory to protect")
+    i.add_argument("--algo", default="sha256", choices=["sha256", "sha512", "sha1", "md5"])
+    i.add_argument("--exclude", nargs="*", default=["*.log", "*.pyc", "__pycache__", ".git"],
+                   help="filename patterns to skip")
+    i.set_defaults(func=cmd_init)
+
+    c = sub.add_parser("check", help="compare against the baseline")
+    c.add_argument("--directory", help="override the baseline directory")
+    c.set_defaults(func=cmd_check)
+
+    w = sub.add_parser("watch", help="check repeatedly")
+    w.add_argument("--directory", help="override the baseline directory")
+    w.add_argument("--interval", type=int, default=30, help="seconds between checks")
+    w.set_defaults(func=cmd_watch)
+    return p
+
+
+def main():
+    args = build_parser().parse_args()
+    setup_logging(args.log)
+    args.func(args)
+
+
+if __name__ == "__main__":
+    main()
